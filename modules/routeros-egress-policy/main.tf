@@ -4,6 +4,8 @@ locals {
     if egress.routing_table != "main"
   }
 
+  source_default_egresses = toset([for source in values(var.sources) : source.default_egress])
+
   egress_has_address_list_policy = {
     for name, egress in var.egresses : name => (
       length(coalesce(try(egress.destination_prefixes, null), [])) > 0
@@ -19,13 +21,13 @@ locals {
 
   mangle_non_main_egresses = {
     for name, egress in local.non_main_egresses : name => egress
-    if local.egress_has_address_list_policy[name] || name == var.default_egress
+    if local.egress_has_address_list_policy[name] || contains(local.source_default_egresses, name)
   }
 
   egress_marks = {
     for name, egress in var.egresses : name => {
       connection = coalesce(try(egress.connection_mark, null), "to-${name}")
-      routing    = coalesce(try(egress.routing_mark, null), "to-${name}")
+      routing    = coalesce(egress.routing_mark, egress.routing_table)
     }
   }
 
@@ -170,14 +172,14 @@ locals {
     ]) : entry.key => entry
   }
 
-  default_egress_marks = {
+  non_main_default_sources = {
     for source_name, source in var.sources : source_name => {
-      egress_name  = var.default_egress
-      in_interface = try(source.in_interface, null)
-      src_address  = local.source_src_addresses[source_name]
-      comment      = coalesce(try(var.egresses[var.default_egress].comment, null), "Default egress ${var.default_egress}")
+      egress_name  = source.default_egress
+      in_interface = source.in_interface
+      src_address  = source.src_address
+      comment      = coalesce(var.egresses[source.default_egress].comment, "Default egress ${source.default_egress}")
     }
-    if var.egresses[var.default_egress].routing_table != "main" && contains(local.source_allowed_egresses[source_name], var.default_egress)
+    if try(var.egresses[source.default_egress].routing_table != "main", false)
   }
 
   routing_marks = {
@@ -190,7 +192,9 @@ locals {
           src_address  = local.source_src_addresses[source_name]
           comment      = coalesce(try(egress.comment, null), "Egress ${egress_name}")
         }
-        if contains(local.source_allowed_egresses[source_name], egress_name)
+        if contains(local.source_allowed_egresses[source_name], egress_name) && (
+          local.egress_has_address_list_policy[egress_name] || source.default_egress == egress_name
+        )
       ]
     ]) : entry.key => entry
   }
@@ -258,6 +262,18 @@ resource "routeros_ip_route" "egress_default" {
   depends_on = [routeros_routing_table.egress]
 }
 
+resource "routeros_routing_rule" "default_egress_only" {
+  for_each = local.non_main_default_sources
+
+  # Apply the same terminal lookup to explicit and default traffic using this mark.
+  action       = "lookup-only-in-table"
+  interface    = each.value.in_interface
+  src_address  = each.value.src_address == null || can(cidrhost(each.value.src_address, 0)) ? each.value.src_address : "${each.value.src_address}/32"
+  routing_mark = local.egress_marks[each.value.egress_name].routing
+  table        = routeros_routing_table.egress[each.value.egress_name].name
+  comment      = "Keep ${each.key} traffic in its default egress table"
+}
+
 resource "routeros_ip_route" "static_egress" {
   for_each = local.static_route_entries
 
@@ -276,6 +292,19 @@ resource "routeros_ip_firewall_mangle" "local_bypass" {
   src_address  = each.value.src_address
   dst_address  = each.value.dst_address
   comment      = "Bypass policy routing for local destination"
+}
+
+resource "routeros_ip_firewall_mangle" "router_local_bypass" {
+  for_each = local.non_main_default_sources
+
+  # Prerouting mangle sees router-local DNS before dstnat. Leave it unmarked
+  # so main can route the translated packet to the DNS resolver's local link.
+  action           = "accept"
+  chain            = var.chain
+  in_interface     = each.value.in_interface
+  src_address      = local.source_src_addresses[each.key]
+  dst_address_type = "local"
+  comment          = "Bypass policy routing for traffic to the router"
 }
 
 resource "routeros_ip_firewall_mangle" "main_egress_bypass" {
@@ -311,17 +340,18 @@ resource "routeros_ip_firewall_mangle" "explicit_non_main_connection" {
   depends_on = [
     routeros_ip_firewall_addr_list.destination,
     routeros_ip_firewall_mangle.local_bypass,
+    routeros_ip_firewall_mangle.router_local_bypass,
     routeros_ip_firewall_mangle.main_egress_bypass,
   ]
 }
 
 resource "routeros_ip_firewall_mangle" "default_connection" {
-  for_each = local.default_egress_marks
+  for_each = local.non_main_default_sources
 
   action              = "mark-connection"
   chain               = var.chain
   in_interface        = each.value.in_interface
-  src_address         = each.value.src_address
+  src_address         = local.source_src_addresses[each.key]
   connection_state    = "new"
   connection_mark     = "no-mark"
   new_connection_mark = local.egress_marks[each.value.egress_name].connection
@@ -330,8 +360,10 @@ resource "routeros_ip_firewall_mangle" "default_connection" {
 
   depends_on = [
     routeros_ip_firewall_mangle.local_bypass,
+    routeros_ip_firewall_mangle.router_local_bypass,
     routeros_ip_firewall_mangle.main_egress_bypass,
     routeros_ip_firewall_mangle.explicit_non_main_connection,
+    routeros_routing_rule.default_egress_only,
   ]
 }
 
@@ -352,4 +384,23 @@ resource "routeros_ip_firewall_mangle" "routing" {
     routeros_ip_firewall_mangle.default_connection,
     routeros_ip_route.egress_default,
   ]
+}
+
+locals {
+  mangle_rule_ids = concat(
+    [for rule in routeros_ip_firewall_mangle.local_bypass : rule.id],
+    [for rule in routeros_ip_firewall_mangle.router_local_bypass : rule.id],
+    [for rule in routeros_ip_firewall_mangle.main_egress_bypass : rule.id],
+    [for rule in routeros_ip_firewall_mangle.explicit_non_main_connection : rule.id],
+    [for rule in routeros_ip_firewall_mangle.default_connection : rule.id],
+    [for rule in routeros_ip_firewall_mangle.routing : rule.id],
+  )
+}
+
+# Creation dependencies cannot reorder rules already on the router.
+resource "routeros_move_items" "mangle_order" {
+  count = length(local.mangle_rule_ids) > 1 ? 1 : 0
+
+  resource_path = "/ip/firewall/mangle"
+  sequence      = local.mangle_rule_ids
 }

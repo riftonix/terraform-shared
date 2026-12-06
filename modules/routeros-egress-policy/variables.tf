@@ -1,9 +1,10 @@
 variable "sources" {
-  description = "Traffic sources governed by this egress policy"
+  description = "Traffic sources governed by this egress policy. Unmatched traffic uses default_egress when set, or the main table otherwise."
   type = map(object({
     in_interface   = optional(string)
     src_address    = optional(string)
     allowed_egress = optional(set(string))
+    default_egress = optional(string)
   }))
 
   validation {
@@ -12,6 +13,22 @@ variable "sources" {
       try(source.in_interface, null) != null || try(source.src_address, null) != null
     ])
     error_message = "Each source must set at least one of in_interface or src_address."
+  }
+
+  validation {
+    condition = alltrue([
+      for source in values(var.sources) :
+      source.default_egress == null ? true : contains(keys(var.egresses), source.default_egress)
+    ])
+    error_message = "Each sources[*].default_egress must be a key in egresses when set."
+  }
+
+  validation {
+    condition = alltrue([
+      for source in values(var.sources) :
+      source.default_egress == null || source.allowed_egress == null ? true : contains(source.allowed_egress, source.default_egress)
+    ])
+    error_message = "Each sources[*].default_egress must be allowed by the source's allowed_egress when set."
   }
 }
 
@@ -74,16 +91,6 @@ variable "egresses" {
       ]
     ]))
     error_message = "dns_resolver.domains must be lowercase DNS names without a trailing dot."
-  }
-}
-
-variable "default_egress" {
-  description = "Egress name used for traffic that does not match any bypass or explicit egress list"
-  type        = string
-
-  validation {
-    condition     = contains(keys(var.egresses), var.default_egress)
-    error_message = "default_egress must be a key in egresses."
   }
 }
 
