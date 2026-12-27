@@ -4,8 +4,31 @@ variable "name" {
 }
 
 variable "ovpn_config_path" {
-  description = "Local path to the .ovpn file imported into RouterOS"
+  description = "Local path to the .ovpn file imported into RouterOS; mutually exclusive with ovpn_config_content"
   type        = string
+  default     = null
+
+  validation {
+    condition     = var.ovpn_config_path == null ? true : trimspace(var.ovpn_config_path) != ""
+    error_message = "ovpn_config_path must not be empty when set."
+  }
+}
+
+variable "ovpn_config_content" {
+  description = "Inline .ovpn configuration content imported into RouterOS; mutually exclusive with ovpn_config_path"
+  type        = string
+  sensitive   = true
+  default     = null
+
+  validation {
+    condition     = nonsensitive(var.ovpn_config_content == null ? true : trimspace(var.ovpn_config_content) != "")
+    error_message = "ovpn_config_content must not be empty when set."
+  }
+
+  validation {
+    condition     = (var.ovpn_config_path != null) != nonsensitive(var.ovpn_config_content != null)
+    error_message = "Exactly one of ovpn_config_path or ovpn_config_content must be set."
+  }
 }
 
 variable "ovpn_user" {
