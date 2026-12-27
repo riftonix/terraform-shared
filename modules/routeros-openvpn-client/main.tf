@@ -1,5 +1,8 @@
 locals {
   ovpn_file_name                          = "${var.name}.ovpn"
+  has_ovpn_config_content                 = nonsensitive(var.ovpn_config_content != null)
+  ovpn_config_contents                    = local.has_ovpn_config_content ? var.ovpn_config_content : file(var.ovpn_config_path)
+  ovpn_config_sha256                      = local.has_ovpn_config_content ? nonsensitive(sha256(var.ovpn_config_content)) : filesha256(var.ovpn_config_path)
   routing_table                           = coalesce(try(var.egress.routing_table, null), "to-${var.egress.name}")
   gateway                                 = coalesce(try(var.egress.gateway, null), var.name)
   comment                                 = coalesce(var.comment, try(var.egress.comment, null), "OpenVPN client ${var.name}")
@@ -15,7 +18,7 @@ locals {
 
 resource "routeros_file" "ovpn_config" {
   name     = local.ovpn_file_name
-  contents = file(var.ovpn_config_path)
+  contents = local.ovpn_config_contents
 }
 
 resource "routeros_system_script" "import_ovpn" {
@@ -108,7 +111,7 @@ resource "routeros_system_script" "import_ovpn" {
   EOS
 
   launch_trigger = sha1(jsonencode({
-    file                      = filesha256(var.ovpn_config_path)
+    file                      = local.ovpn_config_sha256
     name                      = var.name
     skip_cert_import          = var.skip_cert_import
     set_imported_certificate  = var.set_imported_certificate
